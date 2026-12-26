@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<title>AAT / HACTL 合併查單</title>
+<style>
+  body { font-family: "Microsoft JhengHei", sans-serif; background:#f4f6f9; margin:0; padding:30px; }
+  .box { background:#fff; max-width:760px; margin:0 auto; padding:24px; border-radius:12px; box-shadow:0 4px 16px rgba(0,0,0,0.1); }
+  h2 { margin-top:0; color:#004080; }
+  textarea { width:100%; height:120px; padding:10px; border:1px solid #ccc; border-radius:8px; font-size:14px; box-sizing:border-box; }
+  button.go { margin-top:12px; background:#0066cc; color:#fff; border:none; padding:10px 18px; font-size:15px; border-radius:8px; cursor:pointer; }
+  button.go:hover { background:#0052a3; }
+  button.go:disabled { background:#999; cursor:not-allowed; }
+  .result { margin-top:20px; border-top:1px solid #eee; padding-top:14px; }
+  .card { padding:10px 14px; margin-bottom:10px; border-radius:8px; font-size:14px; }
+  .departed { background:#e6f9ec; border-left:5px solid #28a745; }
+  .ready { background:#fff8e1; border-left:5px solid #ffc107; }
+  .notdeparted { background:#fff8e1; border-left:5px solid #ffc107; }
+  .invalid { background:#fdecea; border-left:5px solid #dc3545; }
+  .flight { color:#555; font-size:13px; margin-top:4px; white-space:pre-line; }
+  .summary { margin:10px 0; font-weight:bold; color:#333; }
+  .tag { display:inline-block; font-size:12px; padding:1px 6px; border-radius:4px; background:#eef; color:#004080; margin-left:6px; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h2>起飛狀態查詢（AAT / HACTL 自動查）</h2>
+
+  <p>每行輸入一個提單號（可批量，會自動查 AAT，查唔到再查 HACTL）：</p>
+  <textarea id="awbs" placeholder="235-99043884&#10;172-07859633&#10;065-39018674&#10;807-38489850"></textarea>
+  <br>
+  <button class="go" id="btn" onclick="doCheck()">查詢</button>
+  <div class="summary" id="summary"></div>
+  <div class="result" id="result"></div>
+</div>
+
+<script>
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// ==================== AAT ====================
+const AAT_URL = "https://cargo.aat.com.hk/expimpextapi/api/agent/trackAWB/fetchafterlogin";
+const AAT_HEADERS = {
+  "Accept": "application/json, text/plain, */*",
+  "Content-Type": "application/json",
+  "Origin": "https://cargo.aat.com.hk",
+  "Referer": "https://cargo.aat.com.hk/",
+  "X-App-Name": "CosysCustomerWeb",
+  "X-Auth-User-Id": "UNKNOWN",
+  "X-Auth-User-Type": "AGENT",
+  "X-Locale": "en_US",
+  "X-Request-Id": "UI-3c6827a8-b6bd-4845-b2c4-6aa866c1d86b",
+  "X-Tenant-Id": "AAT",
+  "X-Time-Zone-Offset": "-480"
+};
+
+async function checkAAT(awb) {
+  const clean = String(awb).replace(/-/g, "").trim();
+  const payload = {
+    authorizationId: null,
+    awbNumber: [clean],
+    flagCRUD: "C",
+    locale: null,
+    loggedInUser: null,
+    messageList: [],
+    noCacheId: null,
+    searchBeforeLogin: true,
+    terminal: null,
+    userType: "AGENT"
+  };
+
+  try {
+    const resp = await fetch(AAT_URL, {
+      method: "POST",
+      headers: AAT_HEADERS,
+      body: JSON.stringify(payload)
+    });
+    if (!resp.ok) return { awb, source: "AAT", status: "HTTP " + resp.status };
+
+    const data = await resp.json();
+    const list = data.data || [];
+    if (!list.length) return { awb, source: "AAT", status: "Invalid / No record" };
+
+    const shipment = list[0];
+    if (!shipment.origin || shipment.shipmentId === 0) {
+      return { awb, source: "AAT", status: "Invalid / No record" };
+    }
+
+    const statusInfos = shipment.trackShipmentStatusInfo || [];
+    let latest = null;
+
+    for (const info of statusInfos) {
+      const name = info.eventName || "";
+      if (name.includes("Departed")) {
+        return {
+          awb, source: "AAT", status: "Departed",
+          flight: info.flightKey,
+          departed_time: info.departedDateTime || info.eventTime,
+          event: name,
+          detail: `路線: ${shipment.origin || '?'} → ${shipment.destination || '?'} ｜ 件數: ${shipment.pieces ?? '-'} ｜ 重量: ${shipment.weight ?? '-'}`
+        };
+      }
+      latest = info;
+    }
+
+    const detailParts = [];
+    if (shipment.origin || shipment.destination) {
+      detailParts.push(`路線: ${shipment.origin || '?'} → ${shipment.destination || '?'}`);
+    }
+    if (shipment.pieces != null) detailParts.push(`件數: ${shipment.pieces}`);
+    if (shipment.weight != null) detailParts.push(`重量: ${shipment.weight}`);
+    if (latest) {
+      detailParts.push(`最新狀態: ${latest.eventName || '-'}`);
+    }
+
+    return { awb, source: "AAT", status: "Not Departed", detail: detailParts.join(' ｜ ') };
+
+  } catch (e) {
+    return { awb, source: "AAT", status: "Error: " + e.message };
+  }
+}
+
+// ==================== HACTL ====================
+const HACTL_API_BASE = 'https://cplus.hactl.com/cplusservice/hacnetdata/public';
+
+function parseMawbLine(line) {
+  const s = (line || '').trim();
+  if (!s) return null;
+  const digits = s.replace(/\D/g, '');
+  if (digits.length < 8) return null;
+  const num = digits.slice(-8);
+  let prefix = '752';
+  if (digits.length >= 11) prefix = digits.slice(0, 3);
+  return { documentPrefix: prefix, documentNumber: num, raw: s };
+}
+
+async function callHactlOnce(awbPrefix, awbSuffix, timeoutMs = 12000) {
+  const body = JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'findHactlCargo',
+    id: Date.now(),
+    params: [{ awbPrefix: String(awbPrefix), awbSuffix: String(awbSuffix) }]
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(`${HACTL_API_BASE}/cargoTrackingFasSvc`, {
+      method: 'POST',
+      headers: {
+        'accept': '*/*',
+        'content-type': 'application/x-www-form-urlencoded; charset=UTF-8'
+      },
+      credentials: 'omit',
+      signal: controller.signal,
+      body
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    return JSON.parse(text);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkHACTL(awb) {
+  const parsed = parseMawbLine(awb);
+  if (!parsed) return { awb, source: "HACTL", status: "Invalid format" };
+
+  try {
+    const json = await callHactlOnce(parsed.documentPrefix, parsed.documentNumber);
+    const res = json && json.result;
+    if (!res) return { awb, source: "HACTL", status: "Invalid / No record" };
+
+    const origin = res.origin || '';
+    const destination = res.destination || '';
+    const departureLines = res.departureLines || [];
+    const receivingLines = res.receivingLines || [];
+    const routeText = `路線: ${origin || '?'} → ${destination || '?'}`;
+
+    if (departureLines.length > 0) {
+      const dep = departureLines[0];
+      const statusCode = String(dep.departedStatus || '').toUpperCase();
+      const flight = dep.departedFltNo || '-';
+      const dateStr = dep.departedFltDate || '-';
+      const actual = dep.departedFltActualTime || '-';
+      const detail = `${routeText} ｜ 件數: ${dep.departedPcs ?? '-'} ｜ 重量: ${dep.departedWt ?? '-'}`;
+
+      if (statusCode === 'D') {
+        return {
+          awb, source: "HACTL", status: "Departed",
+          flight,
+          departed_time: `${dateStr} ${actual}`,
+          event: "Departed",
+          detail
+        };
+      }
+
+      if (statusCode === 'M' || statusCode === 'W' || statusCode === 'AW') {
+        return {
+          awb, source: "HACTL", status: "Ready",
+          flight,
+          departed_time: `${dateStr} ${actual}`,
+          event: statusCode === 'M' ? "Ready for Departure" : "Awaiting Departure",
+          detail
+        };
+      }
+
+      return {
+        awb, source: "HACTL", status: "Ready",
+        flight,
+        departed_time: `${dateStr} ${actual}`,
+        event: `狀態: ${statusCode || '-'}`,
+        detail
+      };
+    }
+
+    if (receivingLines.length > 0) {
+      const rv = receivingLines[0];
+      return {
+        awb, source: "HACTL", status: "Not Departed",
+        detail: `${routeText} ｜ 已收件 ｜ 件數: ${rv.receivedPcs ?? '-'} ｜ 重量: ${rv.receivedWt ?? '-'}`
+      };
+    }
+
+    return {
+      awb, source: "HACTL", status: "Not Departed",
+      detail: `${routeText} ｜ 暫無起飛紀錄`
+    };
+
+  } catch (e) {
+    return { awb, source: "HACTL", status: "Error: " + e.message };
+  }
+}
+
+// ==================== 自動查（先 AAT，再 HACTL） ====================
+async function checkAuto(awb) {
+  // 先查 AAT
+  const aatRes = await checkAAT(awb);
+  if (aatRes.status !== "Invalid / No record" && aatRes.status !== "Invalid format" && !aatRes.status.startsWith("Error")) {
+    return aatRes;
+  }
+
+  // AAT 查唔到，再查 HACTL
+  const hactlRes = await checkHACTL(awb);
+  if (hactlRes.status !== "Invalid / No record" && hactlRes.status !== "Invalid format") {
+    hactlRes.fallbackFrom = "AAT";
+    return hactlRes;
+  }
+
+  // 兩邊都查唔到
+  return aatRes;
+}
+
+// ==================== 主流程 ====================
+async function doCheck() {
+  const btn = document.getElementById("btn");
+  const text = document.getElementById("awbs").value.trim();
+  const list = text.split(/\r?\n|,/).map(x => x.trim()).filter(x => x);
+  if (!list.length) { alert("請輸入提單號"); return; }
+
+  btn.disabled = true;
+  const resDiv = document.getElementById("result");
+  const sumDiv = document.getElementById("summary");
+  resDiv.innerHTML = "查詢中，請稍等...";
+  sumDiv.innerHTML = "";
+
+  const results = [];
+  for (const awb of list) {
+    const r = await checkAuto(awb);
+    results.push(r);
+    await sleep(400);
+  }
+
+  const departedCount = results.filter(r => r.status === "Departed").length;
+  const readyCount = results.filter(r => r.status === "Ready").length;
+  const notCount = results.filter(r => r.status === "Not Departed").length;
+  sumDiv.innerHTML = `總數 ${list.length} ｜ 已起飛 ${departedCount} ｜ 準備起飛 ${readyCount} ｜ 未起飛 ${notCount}`;
+
+  resDiv.innerHTML = "";
+  results.forEach(item => {
+    const div = document.createElement("div");
+    div.className = "card";
+    const sourceTag = `<span class="tag">${item.source || ''}</span>`;
+    const fbTag = item.fallbackFrom ? `<span class="tag">由${item.fallbackFrom}轉查</span>` : '';
+
+    if (item.status === "Departed") {
+      div.classList.add("departed");
+      div.innerHTML = `<b>✅ ${item.awb} 已起飛</b>${sourceTag}${fbTag}
+        <div class="flight">航班: ${item.flight || "-"} ｜ 時間: ${item.departed_time || "-"} ｜ 事件: ${item.event || "-"}\n${item.detail || ''}</div>`;
+    } else if (item.status === "Ready") {
+      div.classList.add("ready");
+      div.innerHTML = `<b>🟡 ${item.awb} 準備起飛（未正式起飛）</b>${sourceTag}${fbTag}
+        <div class="flight">狀態: ${item.event || "-"} ｜ 航班: ${item.flight || "-"} ｜ 時間: ${item.departed_time || "-"}\n${item.detail || ''}</div>`;
+    } else if (item.status === "Not Departed") {
+      div.classList.add("notdeparted");
+      div.innerHTML = `<b>⏳ ${item.awb} 未起飛</b>${sourceTag}${fbTag}
+        <div class="flight">${item.detail || ''}</div>`;
+    } else {
+      div.classList.add("invalid");
+      div.innerHTML = `<b>❌ ${item.awb} ${item.status}</b>${sourceTag}`;
+    }
+    resDiv.appendChild(div);
+  });
+
+  btn.disabled = false;
+}
+</script>
+</body>
+</html>
